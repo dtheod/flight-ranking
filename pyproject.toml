@@ -14,6 +14,9 @@ dependencies = [
     "pydantic>=2.6.0",
     "polars>=1.35.2",
     "altair>=6.0.0",
+    "lightgbm>=4.7.0",
+    "mlflow>=3.18.0",
+    "matplotlib>=3.11.2",
 ]
 
 [project.optional-dependencies]

@@ -1,0 +1,57 @@
+# agent-model-tuner config for the flight ranker. Paths are relative to this file.
+# Run with: make tune
+editable: src/train_model.py
+# rebuild features only if stale, then always retrain (a plain `make train` could skip
+# a candidate written within the same second as the last model, since make 3.81 uses
+# whole-second timestamps), then log the candidate to MLflow
+run: ["sh", "-c", "make features && uv run python -m src.train_model && TRACK_SOURCE=tuner uv run python -m src.track val"]
+score: ["uv", "run", "python", "-m", "src.score", "val"]          # September
+holdout: ["uv", "run", "python", "-m", "src.score", "holdout"]    # October, never shown to the agent
+metric: hitrate_at_3
+goal: max
+iterations: 10
+time_budget_s: 600
+workdir: .
+runs_dir: tuner_runs
+
+agent:
+  backend: claude-code                # anthropic | claude-code
+  model: claude-opus-5-5
+
+instructions: |
+  Task: rank the flight options of each search so the option the traveller chose is in
+  the top 3. Metric: HitRate@3 on September searches with more than 10 options (higher
+  is better). The current model scores about 0.41.
+
+  The editable file trains on the `train` split (searches before 2024-09-01) and must
+  write outputs/predictions/val.parquet and outputs/predictions/holdout.parquet, each
+  with exactly one row per option of that split: columns `Id` and a finite float
+  `score` (higher = ranked higher).
+
+  Data: `read_features()` from src.data returns polars DataFrames for "train", "val"
+  and "holdout", one row per option, sorted by `ranker_id` (rows of a search are
+  contiguous). Only "train" has the label `selected` (1 for the chosen option, exactly
+  one per search). Besides the 62 features in FEATURE_GROUPS, each frame has
+  `Id`, `ranker_id`, `profileId`, `companyID`, `requestDate`, `carrier0` (marketing
+  carrier code of the first segment) and `itinerary` (hash of the flights; options with
+  the same value differ only in fare). You may derive new features from these columns,
+  within each search, inside the editable file.
+
+  Feature groups: base (price, durations, stops, cabin, departure/arrival hours, lead
+  time, baggage, travel-policy flag, fare rules, traveller flags), relative (price and
+  duration position within the search), itinerary (fares per itinerary, fare rank,
+  premium over the itinerary's cheapest fare), history (traveller/company past
+  choices; null when there are none), row_order (position in the provider's list).
+
+  Rules:
+  - Never read labels of val or holdout, and never read data/ files directly; use
+    read_features() only. Do not use `Id`, `profileId`, `companyID` or `requestDate`
+    as raw model inputs.
+  - Use only installed packages: polars, numpy, lightgbm (no pandas, scikit-learn,
+    pyarrow).
+  - Save every trained LightGBM model as a .txt file in outputs/models/ (delete old
+    files there first); MLflow tracking reads params and feature names from them.
+  - Keep one run under 5 minutes on a laptop (training takes ~40s now).
+  - Keep training deterministic (fixed seeds). Differences below ~0.01 are within noise
+    (about 2,100 scored searches; reseeding the same model moves the score ~0.01), so
+    prefer changes with a clear rationale over small parameter nudges.

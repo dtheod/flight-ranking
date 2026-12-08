@@ -101,3 +101,9 @@ data/*/*
 
 # Notebooks
 notebooks/*
+# agent-model-tuner run folders
+tuner_runs/
+
+# MLflow tracking (local)
+mlflow.db
+mlruns/
