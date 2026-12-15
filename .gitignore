@@ -107,3 +107,6 @@ tuner_runs/
 # MLflow tracking (local)
 mlflow.db
 mlruns/
+
+# Learning-to-rank blog: kept local, not version controlled
+blog/

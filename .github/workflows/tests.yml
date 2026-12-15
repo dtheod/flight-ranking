@@ -1,0 +1,25 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      # ruff check + format check on the pipeline code (paths in the Makefile)
+      - run: make lint
+      # Python version from .python-version; fails if uv.lock is out of date with pyproject.toml
+      - run: uv sync --locked --extra dev
+      # tests/test_data.py skips here: it needs the competition data, which is not in git
+      - run: uv run pytest -v -rs
+

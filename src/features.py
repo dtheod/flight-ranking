@@ -9,7 +9,8 @@ it (`Id`, `ranker_id`, `profileId`, `companyID`, `requestDate`, `carrier0`, `iti
 `selected`) are keys or the label and must not be fed to a model.
 """
 
-import polars as pl
+import numpy as np
+import pandas as pd
 
 FEATURE_GROUPS: dict[str, list[str]] = {
 	"base": [
@@ -84,237 +85,272 @@ FEATURE_GROUPS: dict[str, list[str]] = {
 }
 
 
-def _minutes(col: str) -> pl.Expr:
-	"""'[d.]HH:MM:SS' -> minutes."""
-	parts = pl.col(col).str.extract_groups(r"^(?:(\d+)\.)?(\d+):(\d+):(\d+)$")
-	return (
-		parts.struct.field("1").cast(pl.Int32).fill_null(0) * 1440
-		+ parts.struct.field("2").cast(pl.Int32) * 60
-		+ parts.struct.field("3").cast(pl.Int32)
+def _minutes(duration: pd.Series) -> pd.Series:
+	"""'[d.]HH:MM:SS' -> minutes (NaN where missing)."""
+	parts = duration.str.extract(r"^(?:(\d+)\.)?(\d+):(\d+):(\d+)$").astype(float)
+	days, hours, minutes = parts[0].fillna(0), parts[1], parts[2]
+	return days * 1440 + hours * 60 + minutes
+
+
+def _n_segments(raw: pd.DataFrame, leg: int) -> pd.Series:
+	"""Number of flight segments in a leg (a segment exists if it has a duration)."""
+	return raw.filter(regex=rf"^legs{leg}_segments\d_duration$").notna().sum(axis=1)
+
+
+def _hour(t: pd.Series) -> pd.Series:
+	return t.dt.hour + t.dt.minute / 60
+
+
+def _days(delta: pd.Series) -> pd.Series:
+	"""Time difference in days, counting whole minutes only."""
+	return np.trunc(delta.dt.total_seconds() / 60) / 1440
+
+
+def _pct_rank(df: pd.DataFrame, col: str, by: list[str]) -> pd.Series:
+	"""0 = smallest in the group, 1 = largest (ties share the lowest rank)."""
+	group = df.groupby(by, dropna=False)[col]
+	rank = group.rank(method="min") - 1
+	size = group.transform("size")
+	# a group of one option gets 0 instead of 0 / 0
+	return (rank / (size - 1)).mask((size == 1) & rank.notna(), 0.0)
+
+
+def _itinerary_id(raw: pd.DataFrame) -> np.ndarray:
+	"""Same flights (possibly different fares) -> same itinerary id."""
+	flights = (
+		raw.filter(regex=r"^legs[01]_segments\d_flightNumber$")
+		.assign(dep0=raw["legs0_departureAt"], dep1=raw["legs1_departureAt"])
+		.fillna("")
+	)
+	key = flights.iloc[:, 0].str.cat(flights.iloc[:, 1:], sep="|")
+	return pd.util.hash_pandas_object(key, index=False).to_numpy()
+
+
+def _option_features(df: pd.DataFrame, raw: pd.DataFrame) -> pd.DataFrame:
+	"""Attributes of the option itself (price, legs, cabin, fare rules, traveller)."""
+	one_way = raw["legs1_duration"].isna()
+	carrier0 = raw["legs0_segments0_marketingCarrier_code"]
+	# quantity is pieces or kg depending on weightMeasurementType; > 0 means a checked bag
+	# either way. NaN when the allowance is unknown.
+	bags = raw["legs0_segments0_baggageAllowance_quantity"]
+	ff_programmes = raw["frequentFlyer"].str.split(
+		"/"
+	)  # NaN when the traveller has none
+	return df.assign(
+		row_pos=raw.groupby("ranker_id").cumcount(),
+		tax_share=raw["taxes"] / raw["totalPrice"],
+		dur0_min=_minutes(raw["legs0_duration"]),
+		dur1_min=_minutes(raw["legs1_duration"]),
+		one_way=one_way,
+		stops0=_n_segments(raw, 0) - 1,
+		stops1=(_n_segments(raw, 1) - 1).where(~one_way),
+		cabin0=raw["legs0_segments0_cabinClass"],
+		cabin1=raw["legs1_segments0_cabinClass"],
+		max_cabin=raw.filter(regex=r"^legs\d_segments\d_cabinClass$").max(axis=1),
+		carrier0=carrier0,
+		codeshare0=carrier0 != raw["legs0_segments0_operatingCarrier_code"],
+		seats0=raw["legs0_segments0_seatsAvailable"],
+		has_bag0=(bags > 0).astype(float).where(bags.notna()),
+		is_policy=raw["pricingInfo_isAccessTP"],
+		cancellable=raw["miniRules0_statusInfos"],
+		cancel_fee=raw["miniRules0_monetaryAmount"],
+		exchangeable=raw["miniRules1_statusInfos"],
+		exchange_fee=raw["miniRules1_monetaryAmount"],
+		has_corporate_tariff=raw["corporateTariffCode"].notna(),
+		n_ff=ff_programmes.str.len().fillna(0),
+		carrier_in_ff=[
+			isinstance(programmes, list) and carrier in programmes
+			for programmes, carrier in zip(ff_programmes, carrier0, strict=True)
+		],
+		itinerary=_itinerary_id(raw),
 	)
 
 
-def _n_segments(leg: int) -> pl.Expr:
-	return pl.sum_horizontal(
-		pl.col(f"^legs{leg}_segments\\d_duration$").is_not_null().cast(pl.Int8)
+def _time_features(df: pd.DataFrame, raw: pd.DataFrame) -> pd.DataFrame:
+	"""Totals over both legs, departure/arrival hours, lead time and length of stay."""
+	dep0, arr0, dep1, arr1 = (
+		pd.to_datetime(raw[f"legs{leg}_{event}At"], format="ISO8601")
+		for leg, event in [
+			(0, "departure"),
+			(0, "arrival"),
+			(1, "departure"),
+			(1, "arrival"),
+		]
+	)
+	return df.assign(
+		total_dur_min=df["dur0_min"] + df["dur1_min"].fillna(0),
+		total_stops=df["stops0"] + df["stops1"].fillna(0),
+		dep0_hour=_hour(dep0),
+		arr0_hour=_hour(arr0),
+		dep1_hour=_hour(dep1),
+		arr1_hour=_hour(arr1),
+		dep0_weekday=dep0.dt.day_of_week + 1,  # Monday = 1 ... Sunday = 7
+		overnight0=arr0.dt.normalize() != dep0.dt.normalize(),
+		lead_days=_days(dep0 - df["requestDate"]),
+		stay_days=_days(dep1 - arr0),
+		req_hour=_hour(df["requestDate"]),
+		req_weekday=df["requestDate"].dt.day_of_week + 1,
 	)
 
 
-def _hour(col: str) -> pl.Expr:
-	return pl.col(col).dt.hour() + pl.col(col).dt.minute() / 60
-
-
-def _pct_rank(col: str, over: list[str]) -> pl.Expr:
-	"""0 = smallest in the partition, 1 = largest (ties share the lowest rank)."""
-	rank = pl.col(col).rank("min").over(over) - 1
-	return (rank / (pl.len().over(over) - 1)).fill_nan(0.0)
-
-
-def build_features(raw: pl.LazyFrame) -> pl.LazyFrame:
-	"""Raw train/test rows -> one feature row per option, in the original row order."""
-	label = ["selected"] if "selected" in raw.collect_schema() else []
-	ts = {
-		c: pl.col(
-			f"legs{c[-1]}_{'departureAt' if c.startswith('dep') else 'arrivalAt'}"
-		).str.to_datetime()
-		for c in ("dep0", "arr0", "dep1", "arr1")
-	}
-	ff_list = pl.col("frequentFlyer").str.split("/")
-
-	rows = raw.select(
-		"Id",
-		"ranker_id",
-		"profileId",
-		"companyID",
-		"requestDate",
-		*label,
-		"totalPrice",
-		"taxes",
-		"isVip",
-		"sex",
-		row_pos=pl.int_range(pl.len()).over("ranker_id"),
-		tax_share=pl.col("taxes") / pl.col("totalPrice"),
-		dur0_min=_minutes("legs0_duration"),
-		dur1_min=_minutes("legs1_duration"),
-		one_way=pl.col("legs1_duration").is_null(),
-		stops0=_n_segments(0) - 1,
-		stops1=pl.when(pl.col("legs1_duration").is_not_null()).then(_n_segments(1) - 1),
-		cabin0=pl.col("legs0_segments0_cabinClass"),
-		cabin1=pl.col("legs1_segments0_cabinClass"),
-		max_cabin=pl.max_horizontal(pl.col("^legs\\d_segments\\d_cabinClass$")),
-		carrier0=pl.col("legs0_segments0_marketingCarrier_code"),
-		codeshare0=pl.col("legs0_segments0_marketingCarrier_code")
-		!= pl.col("legs0_segments0_operatingCarrier_code"),
-		seats0=pl.col("legs0_segments0_seatsAvailable"),
-		# quantity is pieces or kg depending on weightMeasurementType; > 0 means a checked bag either way
-		has_bag0=pl.col("legs0_segments0_baggageAllowance_quantity") > 0,
-		is_policy=pl.col("pricingInfo_isAccessTP"),
-		cancellable=pl.col("miniRules0_statusInfos"),
-		cancel_fee=pl.col("miniRules0_monetaryAmount"),
-		exchangeable=pl.col("miniRules1_statusInfos"),
-		exchange_fee=pl.col("miniRules1_monetaryAmount"),
-		has_corporate_tariff=pl.col("corporateTariffCode").is_not_null(),
-		n_ff=ff_list.list.len().fill_null(0),
-		carrier_in_ff=ff_list.list.contains(
-			pl.col("legs0_segments0_marketingCarrier_code")
-		).fill_null(False),
-		# same flights (possibly different fares) -> same itinerary id
-		itinerary=pl.concat_str(
-			[
-				pl.col("^legs[01]_segments\\d_flightNumber$").fill_null(""),
-				pl.col("legs0_departureAt"),
-				pl.col("legs1_departureAt").fill_null(""),
-			],
-			separator="|",
-		).hash(),
-		**ts,
+def _search_features(df: pd.DataFrame) -> pd.DataFrame:
+	"""Position of the option within its search (price and duration vs the others)."""
+	search = df.groupby("ranker_id")
+	price, duration = df["totalPrice"], df["total_dur_min"]
+	cheapest = search["totalPrice"].transform("min")
+	shortest = search["total_dur_min"].transform("min")
+	return df.assign(
+		n_options=search["Id"].transform("size"),
+		row_pct=_pct_rank(df, "row_pos", ["ranker_id"]),
+		price_pct=_pct_rank(df, "totalPrice", ["ranker_id"]),
+		price_ratio_min=price / cheapest,
+		log_price_vs_median=np.log(price)
+		- np.log(search["totalPrice"].transform("median")),
+		is_cheapest=price == cheapest,
+		dur_pct=_pct_rank(df, "total_dur_min", ["ranker_id"]),
+		dur_ratio_min=duration / shortest,
+		is_shortest=duration == shortest,
 	)
 
-	rows = rows.with_columns(
-		total_dur_min=pl.col("dur0_min") + pl.col("dur1_min").fill_null(0),
-		total_stops=pl.col("stops0") + pl.col("stops1").fill_null(0),
-		dep0_hour=_hour("dep0"),
-		arr0_hour=_hour("arr0"),
-		dep1_hour=_hour("dep1"),
-		arr1_hour=_hour("arr1"),
-		dep0_weekday=pl.col("dep0").dt.weekday(),
-		overnight0=pl.col("arr0").dt.date() != pl.col("dep0").dt.date(),
-		lead_days=(pl.col("dep0") - pl.col("requestDate")).dt.total_minutes() / 1440,
-		stay_days=(pl.col("dep1") - pl.col("arr0")).dt.total_minutes() / 1440,
-		req_hour=_hour("requestDate"),
-		req_weekday=pl.col("requestDate").dt.weekday(),
-		n_options=pl.len().over("ranker_id"),
-		row_pct=_pct_rank("row_pos", ["ranker_id"]),
-		_itin_min_price=pl.col("totalPrice").min().over("ranker_id", "itinerary"),
-	).drop("dep0", "arr0", "dep1", "arr1")
 
-	cheapest = pl.col("totalPrice").min().over("ranker_id")
-	shortest = pl.col("total_dur_min").min().over("ranker_id")
-	policy = pl.col("is_policy") == 1
-	direct = pl.col("total_stops") == 0
-	rows = rows.with_columns(
-		# within the search
-		price_pct=_pct_rank("totalPrice", ["ranker_id"]),
-		price_ratio_min=pl.col("totalPrice") / cheapest,
-		log_price_vs_median=pl.col("totalPrice").log()
-		- pl.col("totalPrice").median().over("ranker_id").log(),
-		is_cheapest=pl.col("totalPrice") == cheapest,
-		dur_pct=_pct_rank("total_dur_min", ["ranker_id"]),
-		dur_ratio_min=pl.col("total_dur_min") / shortest,
-		is_shortest=pl.col("total_dur_min") == shortest,
-		policy_price_pct=pl.when(policy).then(
-			_pct_rank("totalPrice", ["ranker_id", "is_policy"])
+def _policy_and_carrier_features(df: pd.DataFrame) -> pd.DataFrame:
+	"""Cheapest within the travel policy, cheapest direct option, and carrier share."""
+	price = df["totalPrice"]
+	# the policy flag is missing for some options, so use nullable booleans,
+	# where "unknown and False" is False and "unknown and True" stays unknown
+	policy = df["is_policy"].astype("Float64").eq(1)
+	in_policy = policy.fillna(False).astype(bool)
+	cheapest_in_policy = (
+		price.where(in_policy).groupby(df["ranker_id"]).transform("min")
+	)
+	direct = df["total_stops"] == 0
+	cheapest_direct = price.where(direct).groupby(df["ranker_id"]).transform("min")
+	return df.assign(
+		policy_price_pct=_pct_rank(df, "totalPrice", ["ranker_id", "is_policy"]).where(
+			in_policy
 		),
 		is_cheapest_policy=policy
-		& (
-			pl.col("totalPrice")
-			== pl.col("totalPrice").filter(policy).min().over("ranker_id")
-		),
-		is_cheapest_direct=direct
-		& (
-			pl.col("totalPrice")
-			== pl.col("totalPrice").filter(direct).min().over("ranker_id")
-		),
-		carrier_share=pl.len().over("ranker_id", "carrier0") / pl.col("n_options"),
-		# itinerary vs fare
-		n_itineraries=pl.col("itinerary").n_unique().over("ranker_id"),
-		fares_in_itin=pl.len().over("ranker_id", "itinerary"),
-		fare_rank_in_itin=pl.col("totalPrice")
-		.rank("min")
-		.over("ranker_id", "itinerary"),
-		price_over_itin_min=pl.col("totalPrice") - pl.col("_itin_min_price"),
-		itin_price_pct=(
-			(pl.col("_itin_min_price").rank("dense").over("ranker_id") - 1)
-			/ (pl.col("itinerary").n_unique().over("ranker_id") - 1)
-		).fill_nan(0.0),
+		& price.astype("Float64").eq(cheapest_in_policy.astype("Float64")),
+		is_cheapest_direct=direct & (price == cheapest_direct),
+		carrier_share=df.groupby(["ranker_id", "carrier0"])["Id"].transform("size")
+		/ df["n_options"],
 	)
-	return rows.drop("_itin_min_price")
 
 
-def add_history_features(features: pl.LazyFrame, history: pl.LazyFrame) -> pl.LazyFrame:
+def _itinerary_features(df: pd.DataFrame) -> pd.DataFrame:
+	"""Itinerary vs fare: how many fares share the same flights, and how they compare."""
+	itinerary = df.groupby(["ranker_id", "itinerary"])["totalPrice"]
+	itin_min_price = itinerary.transform("min")
+	n_itineraries = df.groupby("ranker_id")["itinerary"].transform("nunique")
+	# rank of the itinerary's cheapest fare among the search's itineraries (0 = cheapest)
+	itin_rank = itin_min_price.groupby(df["ranker_id"]).rank(method="dense") - 1
+	return df.assign(
+		n_itineraries=n_itineraries,
+		fares_in_itin=itinerary.transform("size"),
+		fare_rank_in_itin=itinerary.rank(method="min"),
+		price_over_itin_min=df["totalPrice"] - itin_min_price,
+		itin_price_pct=(itin_rank / (n_itineraries - 1)).mask(n_itineraries == 1, 0.0),
+	)
+
+
+def build_features(raw: pd.DataFrame) -> pd.DataFrame:
+	"""Raw train/test rows -> one feature row per option, in the original row order."""
+	label = ["selected"] if "selected" in raw.columns else []
+	keys = ["Id", "ranker_id", "profileId", "companyID", "requestDate", *label]
+	return (
+		raw[[*keys, "totalPrice", "taxes", "isVip", "sex"]]
+		.pipe(_option_features, raw)
+		.pipe(_time_features, raw)
+		.pipe(_search_features)
+		.pipe(_policy_and_carrier_features)
+		.pipe(_itinerary_features)
+	)
+
+
+def add_history_features(features: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
 	"""Add traveller/company history from `history`, the chosen rows of labelled searches.
 
 	`history` must have the `build_features` columns (filtered to `selected == 1`). For
 	each search only history rows with an earlier `requestDate` are used. To mimic the
 	test set, pass only choices whose labels would be known at prediction time.
 	"""
-	h = history.select(
-		"profileId",
-		"companyID",
-		"requestDate",
-		"carrier0",
-		"price_pct",
-		"dep0_hour",
-		direct=(pl.col("total_stops") == 0).cast(pl.Float64),
-	).sort("requestDate")
+	h = (
+		history[
+			[
+				"profileId",
+				"companyID",
+				"requestDate",
+				"carrier0",
+				"price_pct",
+				"dep0_hour",
+			]
+		]
+		.assign(direct=(history["total_stops"] == 0).astype(float))
+		.sort_values("requestDate", kind="stable")
+	)
 
-	def cumulative(keys: list[str], prefix: str, sums: list[str]) -> pl.LazyFrame:
-		return h.select(
-			*keys,
-			"requestDate",
-			pl.int_range(1, pl.len() + 1).over(keys).alias(f"{prefix}_n"),
-			*[pl.col(c).cum_sum().over(keys).alias(f"_{prefix}_{c}") for c in sums],
+	def past_choices(
+		left: pd.DataFrame, keys: list[str], prefix: str, sums: tuple[str, ...] = ()
+	) -> pd.DataFrame:
+		"""Add to `left` how many choices (and running sums) per `keys` were made
+		strictly before each row's requestDate: `{prefix}_n`, `_{prefix}_{sum}`."""
+		group = h.groupby(keys)
+		totals = h[[*keys, "requestDate"]].assign(
+			**{f"{prefix}_n": group.cumcount() + 1},
+			**{f"_{prefix}_{c}": group[c].cumsum() for c in sums},
+		)
+		return pd.merge_asof(
+			left, totals, on="requestDate", by=keys, allow_exact_matches=False
 		)
 
-	def asof(left: pl.LazyFrame, right: pl.LazyFrame, keys: list[str]) -> pl.LazyFrame:
-		# last cumulative row strictly before the search's requestDate
-		return left.join_asof(
-			right,
-			on="requestDate",
-			by=keys,
-			allow_exact_matches=False,
-			check_sortedness=False,
+	# per search: the traveller's and the company's earlier choices
+	searches = (
+		features[["ranker_id", "profileId", "companyID", "requestDate"]]
+		.drop_duplicates("ranker_id")
+		.sort_values("requestDate", kind="stable")
+		.pipe(past_choices, ["profileId"], "hist", ("price_pct", "dep0_hour", "direct"))
+		.pipe(past_choices, ["companyID"], "comp")
+		.assign(
+			_hist_price_pct=lambda s: s["_hist_price_pct"] / s["hist_n"],
+			_hist_dep0_hour=lambda s: s["_hist_dep0_hour"] / s["hist_n"],
+			hist_direct_share=lambda s: s["_hist_direct"] / s["hist_n"],
+			hist_n=lambda s: s["hist_n"].fillna(0),
+			comp_n=lambda s: s["comp_n"].fillna(0),
 		)
-
-	searches = features.select(
-		"ranker_id", "profileId", "companyID", "requestDate"
-	).unique("ranker_id")
-	searches = asof(
-		searches.sort("requestDate"),
-		cumulative(["profileId"], "hist", ["price_pct", "dep0_hour", "direct"]),
-		["profileId"],
-	)
-	searches = asof(searches, cumulative(["companyID"], "comp", []), ["companyID"])
-	searches = searches.select(
-		"ranker_id",
-		hist_n=pl.col("hist_n").fill_null(0),
-		comp_n=pl.col("comp_n").fill_null(0),
-		_hist_price_pct=pl.col("_hist_price_pct") / pl.col("hist_n"),
-		_hist_dep0_hour=pl.col("_hist_dep0_hour") / pl.col("hist_n"),
-		hist_direct_share=pl.col("_hist_direct") / pl.col("hist_n"),
+		.loc[
+			:,
+			[
+				"ranker_id",
+				"hist_n",
+				"comp_n",
+				"_hist_price_pct",
+				"_hist_dep0_hour",
+				"hist_direct_share",
+			],
+		]
 	)
 
-	carriers = features.select(
-		"Id", "profileId", "companyID", "carrier0", "requestDate"
-	).sort("requestDate")
-	carriers = asof(
-		carriers,
-		cumulative(["profileId", "carrier0"], "pc", []),
-		["profileId", "carrier0"],
-	)
-	carriers = asof(
-		carriers,
-		cumulative(["companyID", "carrier0"], "cc", []),
-		["companyID", "carrier0"],
+	# per option: how often the traveller / company chose this option's carrier before
+	carriers = (
+		features[["Id", "profileId", "companyID", "carrier0", "requestDate"]]
+		.sort_values("requestDate", kind="stable")
+		.pipe(past_choices, ["profileId", "carrier0"], "pc")
+		.pipe(past_choices, ["companyID", "carrier0"], "cc")
+		.loc[:, ["Id", "pc_n", "cc_n"]]
 	)
 
 	return (
-		features.join(searches, on="ranker_id", how="left", maintain_order="left")
-		.join(
-			carriers.select("Id", "pc_n", "cc_n"),
-			on="Id",
-			how="left",
-			maintain_order="left",
-		)
-		.with_columns(
-			hist_carrier_share=pl.when(pl.col("hist_n") > 0).then(
-				pl.col("pc_n").fill_null(0) / pl.col("hist_n")
+		features.merge(searches, on="ranker_id", how="left")
+		.merge(carriers, on="Id", how="left")
+		.assign(
+			hist_carrier_share=lambda d: (d["pc_n"].fillna(0) / d["hist_n"]).where(
+				d["hist_n"] > 0
 			),
-			comp_carrier_share=pl.when(pl.col("comp_n") > 0).then(
-				pl.col("cc_n").fill_null(0) / pl.col("comp_n")
+			comp_carrier_share=lambda d: (d["cc_n"].fillna(0) / d["comp_n"]).where(
+				d["comp_n"] > 0
 			),
-			price_pct_vs_hist=pl.col("price_pct") - pl.col("_hist_price_pct"),
-			dep0_hour_vs_hist=(pl.col("dep0_hour") - pl.col("_hist_dep0_hour")).abs(),
+			price_pct_vs_hist=lambda d: d["price_pct"] - d["_hist_price_pct"],
+			dep0_hour_vs_hist=lambda d: (d["dep0_hour"] - d["_hist_dep0_hour"]).abs(),
 		)
-		.drop("pc_n", "cc_n", "_hist_price_pct", "_hist_dep0_hour")
+		.drop(columns=["pc_n", "cc_n", "_hist_price_pct", "_hist_dep0_hour"])
 	)
