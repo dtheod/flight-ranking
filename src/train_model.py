@@ -11,7 +11,7 @@ split definitions, features and scorer live in src/data.py, src/features.py, src
 
 import lightgbm as lgb
 import numpy as np
-import polars as pl
+import pandas as pd
 
 from src.data import OUTPUTS, read_features
 from src.features import FEATURE_GROUPS
@@ -45,36 +45,29 @@ MIN_SCORED_OPTIONS = 10
 ENSEMBLE_SEEDS = [0, 1, 2]
 
 
-def carrier_mapping(train: pl.DataFrame) -> dict[str, float]:
-	counts = (
-		train.select(c=pl.col("carrier0").cast(pl.Utf8))
-		.drop_nulls()
-		.group_by("c")
-		.len()
-		.filter(pl.col("len") >= MIN_CARRIER_ROWS)
+def carrier_mapping(train: pd.DataFrame) -> dict[str, float]:
+	frequent = (
+		train["carrier0"].value_counts().loc[lambda n: n >= MIN_CARRIER_ROWS].index
 	)
-	return {c: float(i) for i, c in enumerate(sorted(counts["c"].to_list()))}
+	return {c: float(i) for i, c in enumerate(sorted(frequent))}
 
 
-def add_features(frame: pl.DataFrame, mapping: dict[str, float]) -> pl.DataFrame:
-	carrier = pl.col("carrier0").cast(pl.Utf8)
-	return frame.with_columns(
-		x_carrier0=carrier.replace_strict(
-			mapping, default=None, return_dtype=pl.Float32
-		),
-	)
+def add_features(frame: pd.DataFrame, mapping: dict[str, float]) -> pd.DataFrame:
+	# carriers outside the mapping (rare or unseen in train) become NaN
+	return frame.assign(x_carrier0=frame["carrier0"].map(mapping).astype("float32"))
 
 
-def to_X(frame: pl.DataFrame) -> np.ndarray:
-	X = frame.select([pl.col(c).cast(pl.Float32) for c in ALL_FEATURES]).to_numpy()
+def to_X(frame: pd.DataFrame) -> np.ndarray:
+	X = frame[ALL_FEATURES].astype("float32").to_numpy()
 	assert X.shape[1] == len(ALL_FEATURES), (X.shape, len(ALL_FEATURES))
 	return X
 
 
 def to_dataset(
-	frame: pl.DataFrame, reference: lgb.Dataset | None = None
+	frame: pd.DataFrame, reference: lgb.Dataset | None = None
 ) -> lgb.Dataset:
-	groups = frame.group_by("ranker_id", maintain_order=True).len()["len"].to_numpy()
+	# options per search, in the order the searches appear (frames are sorted by ranker_id)
+	groups = frame.groupby("ranker_id", sort=False).size().to_numpy()
 	return lgb.Dataset(
 		to_X(frame),
 		frame["selected"].to_numpy(),
@@ -86,20 +79,18 @@ def to_dataset(
 	)
 
 
-def best_num_rounds(train: pl.DataFrame) -> int:
-	searches = train.group_by("ranker_id", maintain_order=True).agg(
-		d=pl.col("requestDate").min(), n=pl.len()
+def best_num_rounds(train: pd.DataFrame) -> int:
+	searches = train.groupby("ranker_id", sort=False).agg(
+		d=("requestDate", "min"), n=("Id", "size")
 	)
-	dates = searches["d"].sort()
+	dates = searches["d"].sort_values().to_numpy()
 	cutoff = dates[int(len(dates) * (1 - TUNE_FRACTION))]
-	fit_ids = searches.filter(pl.col("d") < cutoff)["ranker_id"]
-	tune_ids = searches.filter(
-		(pl.col("d") >= cutoff) & (pl.col("n") > MIN_SCORED_OPTIONS)
-	)["ranker_id"]
-	fit_data = to_dataset(train.filter(pl.col("ranker_id").is_in(fit_ids.implode())))
-	tune_data = to_dataset(
-		train.filter(pl.col("ranker_id").is_in(tune_ids.implode())), reference=fit_data
-	)
+	fit_ids = searches.index[searches["d"] < cutoff]
+	tune_ids = searches.index[
+		(searches["d"] >= cutoff) & (searches["n"] > MIN_SCORED_OPTIONS)
+	]
+	fit_data = to_dataset(train[train["ranker_id"].isin(fit_ids)])
+	tune_data = to_dataset(train[train["ranker_id"].isin(tune_ids)], reference=fit_data)
 	model = lgb.train(
 		PARAMS,
 		fit_data,
@@ -141,11 +132,11 @@ def main() -> None:
 		frame = frames[split]
 		X = to_X(frame)
 		score = np.mean([m.predict(X) for m in models], axis=0)
-		frame.select("Id", score=pl.Series(score, dtype=pl.Float64)).write_parquet(
-			OUTPUTS / "predictions" / f"{split}.parquet"
+		frame[["Id"]].assign(score=score.astype("float64")).to_parquet(
+			OUTPUTS / "predictions" / f"{split}.parquet", index=False
 		)
 	print(
-		f"trained {len(models)} seeds on {train['ranker_id'].n_unique():,} searches "
+		f"trained {len(models)} seeds on {train['ranker_id'].nunique():,} searches "
 		f"for {num_rounds} rounds; predictions in {OUTPUTS / 'predictions'}"
 	)
 

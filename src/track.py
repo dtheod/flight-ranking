@@ -24,7 +24,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import mlflow
-import polars as pl
+import pandas as pd
 
 from src.data import OUTPUTS, ROOT, load_labels
 from src.score import KS, ranking_metrics
@@ -65,7 +65,7 @@ def git(*args: str) -> str:
 
 
 def split_metrics(split: str) -> dict[str, float]:
-	predictions = pl.read_parquet(OUTPUTS / "predictions" / f"{split}.parquet")
+	predictions = pd.read_parquet(OUTPUTS / "predictions" / f"{split}.parquet")
 	metrics = ranking_metrics(load_labels(split), predictions)
 	return {f"{split}_{name}": value for name, value in metrics.items()}
 

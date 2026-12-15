@@ -10,7 +10,8 @@ rule). Ties are broken randomly with a fixed seed, so constant scores earn nothi
 
 import sys
 
-import polars as pl
+import numpy as np
+import pandas as pd
 
 from src.data import OUTPUTS, load_labels
 
@@ -19,28 +20,29 @@ KS = (1, 3, 5, 10)
 
 
 def rank_options(
-	labels: pl.DataFrame, predictions: pl.DataFrame, seed: int = 0
-) -> pl.DataFrame:
+	labels: pd.DataFrame, predictions: pd.DataFrame, seed: int = 0
+) -> pd.DataFrame:
 	"""Labels with each option's rank in its search (1 = highest score)."""
-	scored = labels.join(predictions.select("Id", "score"), on="Id", how="left")
-	bad = (~scored["score"].is_finite()).fill_null(True).sum()
-	if bad or predictions["Id"].n_unique() != predictions.height:
+	scored = labels.merge(predictions[["Id", "score"]], on="Id", how="left")
+	bad = int((~np.isfinite(scored["score"])).sum())  # missing scores are NaN
+	if bad or predictions["Id"].duplicated().any():
 		raise ValueError(
-			f"predictions must hold one finite score per Id ({bad} of {labels.height} missing or not finite)"
+			f"predictions must hold one finite score per Id ({bad} of {len(labels)} missing or not finite)"
 		)
 	return (
-		scored.with_columns(_tiebreak=pl.int_range(pl.len()).shuffle(seed=seed))
-		.sort(["ranker_id", "score", "_tiebreak"], descending=[False, True, False])
-		.with_columns(
-			rank=pl.int_range(1, pl.len() + 1).over("ranker_id"),
-			n_options=pl.len().over("ranker_id"),
+		# a random order among equal scores, so ties are not broken by row order
+		scored.assign(_tiebreak=np.random.default_rng(seed).permutation(len(scored)))
+		.sort_values(["ranker_id", "score", "_tiebreak"], ascending=[True, False, True])
+		.assign(
+			rank=lambda d: d.groupby("ranker_id").cumcount() + 1,
+			n_options=lambda d: d.groupby("ranker_id")["Id"].transform("size"),
 		)
 	)
 
 
 def ranking_metrics(
-	labels: pl.DataFrame,
-	predictions: pl.DataFrame,
+	labels: pd.DataFrame,
+	predictions: pd.DataFrame,
 	ks: tuple[int, ...] = KS,
 	seed: int = 0,
 ) -> dict[str, float]:
@@ -49,34 +51,26 @@ def ranking_metrics(
 	Every search has exactly one chosen option, so Recall@k equals HitRate@k,
 	Precision@k equals HitRate@k / k, and the ideal DCG is 1.
 	"""
-	ranked = rank_options(labels, predictions, seed).filter(
-		pl.col("n_options") > MIN_OPTIONS
-	)
-	chosen = pl.col("selected") == 1
-	per_search = ranked.group_by("ranker_id").agg(
-		n_chosen=chosen.sum(),
-		**{f"hits_{k}": (chosen & (pl.col("rank") <= k)).sum() for k in ks},
-		**{
-			f"dcg_{k}": (1 / (pl.col("rank") + 1).log(2))
-			.filter(chosen & (pl.col("rank") <= k))
-			.sum()
-			for k in ks
-		},
-	)
-	if (per_search["n_chosen"] != 1).any():
+	ranked = rank_options(labels, predictions, seed).loc[
+		lambda d: d["n_options"] > MIN_OPTIONS
+	]
+	chosen = ranked[ranked["selected"] == 1]
+	n_chosen = chosen.groupby("ranker_id").size()
+	if len(n_chosen) != ranked["ranker_id"].nunique() or (n_chosen != 1).any():
 		raise ValueError("expected exactly one chosen option per search")
+	rank = chosen["rank"]  # rank of the chosen option, one value per search
 	metrics = {}
 	for k in ks:
-		hits = per_search[f"hits_{k}"]
-		metrics[f"precision_at_{k}"] = (hits / k).mean()
-		metrics[f"recall_at_{k}"] = hits.mean()
-		metrics[f"ndcg_at_{k}"] = per_search[f"dcg_{k}"].mean()
-		metrics[f"hitrate_at_{k}"] = (hits > 0).mean()
+		hit = rank <= k
+		metrics[f"precision_at_{k}"] = float((hit / k).mean())
+		metrics[f"recall_at_{k}"] = float(hit.mean())
+		metrics[f"ndcg_at_{k}"] = float((hit / np.log2(rank + 1)).mean())
+		metrics[f"hitrate_at_{k}"] = float(hit.mean())
 	return metrics
 
 
 def hitrate_at_3(
-	labels: pl.DataFrame, predictions: pl.DataFrame, seed: int = 0
+	labels: pd.DataFrame, predictions: pd.DataFrame, seed: int = 0
 ) -> float:
 	return ranking_metrics(labels, predictions, ks=(3,), seed=seed)["hitrate_at_3"]
 
@@ -85,5 +79,5 @@ if __name__ == "__main__":
 	split = sys.argv[1]
 	if split not in ("val", "holdout"):
 		sys.exit("usage: python -m src.score val|holdout")
-	predictions = pl.read_parquet(OUTPUTS / "predictions" / f"{split}.parquet")
+	predictions = pd.read_parquet(OUTPUTS / "predictions" / f"{split}.parquet")
 	print(f"hitrate_at_3 {hitrate_at_3(load_labels(split), predictions):.4f}")

@@ -14,7 +14,7 @@ Usage: python -m src.data   (writes outputs/features/{train,val,holdout}.parquet
 from datetime import datetime
 from pathlib import Path
 
-import polars as pl
+import pandas as pd
 
 from src.features import add_history_features, build_features
 
@@ -29,50 +29,50 @@ SPLITS: dict[str, tuple[datetime | None, datetime | None]] = {
 }
 
 
-def in_split(name: str) -> pl.Expr:
+def in_split(df: pd.DataFrame, name: str) -> pd.Series:
+	"""True for the rows of `df` whose requestDate falls in split `name`."""
 	start, end = SPLITS[name]
-	expr = pl.lit(True)
+	mask = pd.Series(True, index=df.index)
 	if start is not None:
-		expr &= pl.col("requestDate") >= start
+		mask &= df["requestDate"] >= start
 	if end is not None:
-		expr &= pl.col("requestDate") < end
-	return expr
+		mask &= df["requestDate"] < end
+	return mask
 
 
-def load_features() -> dict[str, pl.DataFrame]:
+def load_features() -> dict[str, pd.DataFrame]:
 	"""Feature frames per split, sorted by ranker_id. Only `train` keeps `selected`."""
-	options = build_features(pl.scan_parquet(RAW))
+	options = pd.read_parquet(RAW).pipe(build_features)
+	chosen = options[options["selected"] == 1]
 	frames = {}
 	for name, (start, _) in SPLITS.items():
-		history = options.filter(pl.col("selected") == 1)
-		if start is not None:
-			history = history.filter(pl.col("requestDate") < start)
-		frame = add_history_features(options.filter(in_split(name)), history)
-		if name != "train":
-			frame = frame.drop("selected")
-		frames[name] = frame.collect().sort("ranker_id", maintain_order=True)
+		history = chosen if start is None else chosen[chosen["requestDate"] < start]
+		frames[name] = (
+			options[in_split(options, name)]
+			.pipe(add_history_features, history)
+			.drop(columns=[] if name == "train" else ["selected"])
+			.sort_values("ranker_id", kind="stable")
+			.reset_index(drop=True)
+		)
 	return frames
 
 
-def read_features() -> dict[str, pl.DataFrame]:
+def read_features() -> dict[str, pd.DataFrame]:
 	"""The frames of `load_features`, as saved by `python -m src.data`."""
-	return {name: pl.read_parquet(FEATURES_DIR / f"{name}.parquet") for name in SPLITS}
+	return {name: pd.read_parquet(FEATURES_DIR / f"{name}.parquet") for name in SPLITS}
 
 
-def load_labels(name: str) -> pl.DataFrame:
+def load_labels(name: str) -> pd.DataFrame:
 	"""Id, ranker_id, selected for one split. Used by the scorer only."""
 	return (
-		pl.scan_parquet(RAW)
-		.filter(in_split(name))
-		.select("Id", "ranker_id", "selected")
-		.collect()
+		pd.read_parquet(RAW, columns=["Id", "ranker_id", "selected", "requestDate"])
+		.loc[lambda d: in_split(d, name), ["Id", "ranker_id", "selected"]]
+		.reset_index(drop=True)
 	)
 
 
 if __name__ == "__main__":
 	FEATURES_DIR.mkdir(parents=True, exist_ok=True)
 	for name, frame in load_features().items():
-		frame.write_parquet(FEATURES_DIR / f"{name}.parquet")
-		print(
-			f"{name}: {frame['ranker_id'].n_unique():,} searches, {frame.height:,} rows"
-		)
+		frame.to_parquet(FEATURES_DIR / f"{name}.parquet", index=False)
+		print(f"{name}: {frame['ranker_id'].nunique():,} searches, {len(frame):,} rows")

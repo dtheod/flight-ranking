@@ -28,7 +28,7 @@ instructions: |
   with exactly one row per option of that split: columns `Id` and a finite float
   `score` (higher = ranked higher).
 
-  Data: `read_features()` from src.data returns polars DataFrames for "train", "val"
+  Data: `read_features()` from src.data returns pandas DataFrames for "train", "val"
   and "holdout", one row per option, sorted by `ranker_id` (rows of a search are
   contiguous). Only "train" has the label `selected` (1 for the chosen option, exactly
   one per search). Besides the 62 features in FEATURE_GROUPS, each frame has
@@ -47,8 +47,8 @@ instructions: |
   - Never read labels of val or holdout, and never read data/ files directly; use
     read_features() only. Do not use `Id`, `profileId`, `companyID` or `requestDate`
     as raw model inputs.
-  - Use only installed packages: polars, numpy, lightgbm (no pandas, scikit-learn,
-    pyarrow).
+  - Use only installed packages: pandas, numpy, lightgbm (no scikit-learn). Write the
+    code in pandas, not polars.
   - Save every trained LightGBM model as a .txt file in outputs/models/ (delete old
     files there first); MLflow tracking reads params and feature names from them.
   - Keep one run under 5 minutes on a laptop (training takes ~40s now).
