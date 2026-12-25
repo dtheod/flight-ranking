@@ -15,10 +15,10 @@ TRACKED := outputs/mlflow_run_id.txt
 RESULTS := results/metrics.json
 # agent-model-tuner source for uvx; set TUNER=../agent-model-tuner to use a local clone
 TUNER ?= git+https://github.com/dtheod/agent-model-tuner
-LINT_PATHS := src/features.py src/data.py src/score.py src/train_model.py src/track.py src/results.py scripts tests
+LINT_PATHS := src/features.py src/data.py src/score.py src/compare.py src/train_model.py src/track.py src/results.py scripts tests
 
 .DEFAULT_GOAL := help
-.PHONY: help install data sample features train track score holdout results all mlflow tune test lint blog clean
+.PHONY: help install data sample features train track score holdout compare results all mlflow tune test lint blog clean
 
 help: ## Show the targets
 	@grep -E '^[a-z]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-9s %s\n", $$1, $$2}'
@@ -42,6 +42,10 @@ score: $(PREDICTIONS) ## HitRate@3 on validation (September)
 holdout: $(TRACKED) ## HitRate@3 on the holdout (October), also logged to MLflow; check only at the end
 	$(PY) -m src.score holdout
 	$(PY) -m src.track holdout
+
+compare: $(PREDICTIONS) $(FEATURES) ## Paired HitRate@3 tests: LambdaRank vs shortest-then-cheapest, and across seeds
+	$(PY) -m src.compare val
+	$(PY) -m src.compare holdout
 
 results: $(RESULTS) ## Write results/: metrics and chart of the current model (committed)
 

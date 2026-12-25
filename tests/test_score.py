@@ -3,7 +3,7 @@ import math
 import pandas as pd
 import pytest
 
-from src.score import hitrate_at_3, ranking_metrics
+from src.score import hitrate_at_3, per_search_hitrate_at_3, ranking_metrics
 
 
 def search(ranker_id: str, n: int, chosen: int, start_id: int) -> pd.DataFrame:
@@ -61,3 +61,4 @@ def test_ranking_metrics_for_one_chosen_option_per_search():
 	assert m["ndcg_at_1"] == 0.5
 	assert m["ndcg_at_10"] == pytest.approx((1 + 1 / math.log2(7)) / 2)
 	assert m["hitrate_at_3"] == hitrate_at_3(LABELS, preds)
+	assert float(per_search_hitrate_at_3(LABELS, preds).mean()) == m["hitrate_at_3"]

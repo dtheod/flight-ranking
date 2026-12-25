@@ -2,7 +2,8 @@
 
 Usage: python -m src.train_model   (after `python -m src.data` has written the features)
 Outputs: outputs/models/seed<seed>.txt (one per ensemble seed; average their predictions)
-and outputs/predictions/{val,holdout}.parquet (Id, score).
+and outputs/predictions/{val,holdout}.parquet (Id, score), plus
+outputs/predictions/{val,holdout}_seed<seed>.parquet for per-seed comparison.
 Score them with: python -m src.score val
 
 This is the file agent-model-tuner edits. Only the `train` split has labels here; the
@@ -131,7 +132,13 @@ def main() -> None:
 	for split in ("val", "holdout"):
 		frame = frames[split]
 		X = to_X(frame)
-		score = np.mean([m.predict(X) for m in models], axis=0)
+		seed_scores = [m.predict(X) for m in models]
+		for seed, seed_score in zip(ENSEMBLE_SEEDS, seed_scores, strict=True):
+			frame[["Id"]].assign(score=seed_score.astype("float64")).to_parquet(
+				OUTPUTS / "predictions" / f"{split}_seed{seed}.parquet",
+				index=False,
+			)
+		score = np.mean(seed_scores, axis=0)
 		frame[["Id"]].assign(score=score.astype("float64")).to_parquet(
 			OUTPUTS / "predictions" / f"{split}.parquet", index=False
 		)

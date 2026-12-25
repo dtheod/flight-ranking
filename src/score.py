@@ -69,6 +69,29 @@ def ranking_metrics(
 	return metrics
 
 
+def per_search_hitrate_at_3(
+	labels: pd.DataFrame, predictions: pd.DataFrame, seed: int = 0
+) -> pd.Series:
+	"""HitRate@3 of each scored search (1 if the chosen option is in the top 3).
+
+	Uses the same ranking, tie-break seed and >10-option filter as `hitrate_at_3`.
+	The mean of this series equals `hitrate_at_3` on the same inputs.
+	"""
+	ranked = rank_options(labels, predictions, seed).loc[
+		lambda d: d["n_options"] > MIN_OPTIONS
+	]
+	chosen = ranked[ranked["selected"] == 1]
+	n_chosen = chosen.groupby("ranker_id").size()
+	if len(n_chosen) != ranked["ranker_id"].nunique() or (n_chosen != 1).any():
+		raise ValueError("expected exactly one chosen option per search")
+	hits = (chosen["rank"] <= 3).astype("float64")
+	return pd.Series(
+		hits.to_numpy(),
+		index=pd.Index(chosen["ranker_id"].to_numpy(), name="ranker_id"),
+		name="hitrate_at_3",
+	).sort_index()
+
+
 def hitrate_at_3(
 	labels: pd.DataFrame, predictions: pd.DataFrame, seed: int = 0
 ) -> float:
