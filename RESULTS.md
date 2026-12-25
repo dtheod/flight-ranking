@@ -21,6 +21,8 @@ The tuning gain is statistically significant on both splits. These are 95% paire
 
 Retraining the same model with a different seed moves the score by about ±0.01, so smaller differences are noise. The holdout values of 0.465 to 0.478 reached after tuning sit within that noise. A fair estimate for October is about 0.47.
 
+The tuner kept step 3 because HitRate@3 moved from 0.4076 to 0.4095. That step, and the feature-group effects described below, have not been re-tested here with a paired test: the competition data is not in git. After `make all`, `make compare` writes per-search HitRate@3 and reports LambdaRank against "shortest, then cheapest" and the ensemble seeds, with a paired bootstrap 95% interval and a paired randomization p-value. Those real-data numbers are not filled in on this page until that command is run.
+
 ![All ranking metrics of the current model against the cutoff k: September solid, October dashed](results/metrics.png)
 
 *All ranking metrics of the current model at k = 1, 3, 5 and 10. Solid lines are September (validation) and dashed lines are October (holdout). All lines meet at k = 1 because, with one booked option per search, every metric at k = 1 is the same number.*
@@ -58,6 +60,7 @@ The table above is written by hand, so update it when the model changes.
 - LambdaRank on `base` alone reaches about 0.47, well above the best simple rule (0.31).
 - The other groups each change the score by less than the seed noise on this sample.
 - History covers only about 20% of searches here, so its value needs the full data.
+- `make compare` is the paired test for these small gaps; it needs the Kaggle data and a finished `make all`.
 
 ## Pointwise against LambdaRank
 

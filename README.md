@@ -9,7 +9,7 @@ The repo contains:
 - automated tuning of the training script with [agent-model-tuner](https://github.com/dtheod/agent-model-tuner), in which a Claude agent edits the script
 - exploration and feature notebooks, in [experiments/](experiments/)
 
-The current model ranks the booked option in the top 3 for **0.429** of September searches and **0.478** of October searches. The best simple rule ("shortest, then cheapest") reaches about 0.31. **[RESULTS.md](RESULTS.md)** has all the results: baselines, feature findings, pointwise against LambdaRank, and the tuning run.
+The current model ranks the booked option in the top 3 for **0.429** of September searches and **0.478** of October searches. The best simple rule ("shortest, then cheapest") reaches about 0.31. **[RESULTS.md](RESULTS.md)** has all the results: baselines, feature findings, pointwise against LambdaRank, and the tuning run. `make compare` reports paired HitRate@3 tests (bootstrap interval and randomization p-value) once predictions exist.
 
 ## Quick start
 
@@ -55,10 +55,13 @@ History features for a search only use choices made before its split starts, bec
 | 6. score | `make score`, `make holdout` | `outputs/predictions/` | prints HitRate@3; adds holdout metrics to the MLflow run |
 | 7. results | `make results` | `outputs/` | `results/` (committed) |
 
+`make compare` is optional after training. It writes per-search HitRate@3 to `outputs/hits/` and prints, for LambdaRank against "shortest, then cheapest" and for each pair of ensemble seeds: the HitRate@3 difference, a paired bootstrap 95% interval, and a paired randomization p-value.
+
 Other commands:
 
 ```bash
 make mlflow     # MLflow UI at http://127.0.0.1:5000
+make compare    # paired HitRate@3 tests vs the baseline and across seeds
 make tune       # run agent-model-tuner (calls Claude; not part of make all)
 make test       # pytest
 make lint       # ruff check + format check
@@ -72,12 +75,32 @@ make clean      # delete outputs/ (keeps the sample, results/ and the MLflow run
 | [scripts/make_sample.py](scripts/make_sample.py) | draws the 10% sample | no |
 | [src/features.py](src/features.py) | feature definitions (62 features in five groups) | no |
 | [src/data.py](src/data.py) | splits; writes `outputs/features/{train,val,holdout}.parquet`; `read_features()` | no |
-| [src/train_model.py](src/train_model.py) | trains the ranker; writes `outputs/models/*.txt` and `outputs/predictions/{val,holdout}.parquet` | **yes** |
+| [src/train_model.py](src/train_model.py) | trains the ranker; writes `outputs/models/*.txt`, ensemble `outputs/predictions/{val,holdout}.parquet`, and per-seed `{val,holdout}_seed*.parquet` | **yes** |
 | [src/score.py](src/score.py) | Precision@k, Recall@k, NDCG@k, HitRate@k (k = 1, 3, 5, 10); prints `hitrate_at_3` | no |
+| [src/compare.py](src/compare.py) | per-search HitRate@3; paired bootstrap interval and randomization test | no |
 | [src/track.py](src/track.py) | logs a run to MLflow | no |
 | [src/results.py](src/results.py) | writes `results/`: metrics, chart and settings of the current model | no |
 
 The features, splits and scorer are fixed so that models can be compared fairly; the training script is the only file that changes between experiments. Ties in the scorer are broken randomly with a fixed seed, so a model that gives every option the same score earns nothing.
+
+### Paired HitRate@3 comparisons
+
+A gain of a few thousandths on HitRate@3 can sit inside seed noise. `python -m src.compare val` (or `make compare`) therefore:
+
+1. Scores each run with the same HitRate@3 definition as `src.score`: one value per search with more than 10 options, ties broken randomly with seed 0. The mean of those per-search values equals the printed `hitrate_at_3`.
+2. Saves the per-search table to `outputs/hits/<split>.parquet`.
+3. Reports, for LambdaRank against the "shortest, then cheapest" baseline and for every pair of saved seeds: the difference in HitRate@3, a paired bootstrap 95% interval over searches, and a two-sided paired randomization p-value.
+
+The randomization test follows [ranx](https://github.com/AmenRa/ranx) Fisher's randomization: on each search the two runs' scores are swapped independently. ranx `hit_rate@3` is the same 0/1 hit when a search has one relevant option and scores have no ties. Two differences are intentional: this repo scores only searches with more than 10 options, and it breaks remaining ties with the scorer's random seed. ranx does not apply that filter and does not use that seed (equal scores keep an argsort order). Comparisons here always go through `src.score`, so they match the tuning metric.
+
+Reproduce on real data (needs the Kaggle files in `data/`):
+
+```bash
+make all
+make compare
+```
+
+Without those files the command exits and asks for the download. CI has no competition data; `tests/test_compare.py` checks the metric, the baseline order, the bootstrap interval and the randomization test on synthetic searches.
 
 ### Results files
 
@@ -150,11 +173,13 @@ Every search has exactly one booked option, so some metrics repeat information. 
 │   ├── data.py                       # splits and feature files
 │   ├── train_model.py                # the ranker (edited by the tuner)
 │   ├── score.py                      # fixed scorer
+│   ├── compare.py                    # paired HitRate@3 comparisons
 │   ├── track.py                      # MLflow logging and metrics chart
 │   └── results.py                    # writes results/
 ├── tests/
 │   ├── test_data.py                  # splits and history features (needs the data)
-│   └── test_score.py                 # scorer
+│   ├── test_score.py                 # scorer
+│   └── test_compare.py               # paired HitRate@3 tests (synthetic)
 ├── results/                          # generated by make results, committed
 │   ├── README.md                     # summary table
 │   ├── metrics.json                  # every metric and the model's settings
